@@ -3,6 +3,8 @@ const path = require('path');
 const os = require('os');
 const { createAgent, utils } = require('ssh2');
 
+const AGENT_TIMEOUT_MS = 5000;
+
 /** Expand a leading `~`, which Node's path functions leave untouched. */
 function expandHome(filePath) {
     return filePath.replace(/^~(?=$|[\\/])/, () => os.homedir());
@@ -38,9 +40,30 @@ function loadKey(keyPath, passphrase) {
     return { label, key };
 }
 
+/**
+ * Count the keys an agent holds, giving up on one that does not answer so that
+ * the other login methods can proceed.
+ */
 function countAgentKeys(agent) {
     return new Promise((resolve, reject) => {
-        agent.getIdentities((err, keys) => (err ? reject(err) : resolve(keys.length)));
+        // Hold on to the socket: left open, it would keep the process running
+        let stream;
+        const probe = Object.create(agent);
+        probe.getStream = cb => agent.getStream((err, agentStream) => {
+            stream = agentStream;
+            cb(err, agentStream);
+        });
+
+        const timer = setTimeout(() => {
+            reject(new Error('no response'));
+            if (stream) stream.destroy();
+        }, AGENT_TIMEOUT_MS);
+
+        probe.getIdentities((err, keys) => {
+            clearTimeout(timer);
+            if (err) reject(err);
+            else resolve(keys.length);
+        });
     });
 }
 

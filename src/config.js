@@ -118,12 +118,12 @@ function resolveSSHDefaults(config) {
         config.port = parseInt(hostEntry.port, 10);
     }
 
-    // A .pub IdentityFile stands for its private key, which may live only in the agent
+    // A .pub IdentityFile stands for its private key, which may live only in the agent.
+    // Missing files are kept so that a failed login can name them.
     config._identityFiles = [].concat(hostEntry.identityfile || [])
         .map(keyPath => expandHome(keyPath.replace(/\.pub$/, ''))
             .replace(/%d/g, () => os.homedir())
-            .replace(/%h/g, () => config.server))
-        .filter(keyPath => fs.existsSync(keyPath));
+            .replace(/%h/g, () => config.server));
 
     config._agent = resolveAgentSocket(hostEntry.identityagent);
 
