@@ -112,7 +112,8 @@ async function main(options) {
     spinner.start(`Connecting to ${config.server} via ${config.protocol.toUpperCase()}...`);
     try {
         await client.connect();
-        spinner.succeed(`Connected to ${config.server}`);
+        const via = client.authenticatedWith ? ` using ${client.authenticatedWith}` : '';
+        spinner.succeed(`Connected to ${config.server}${via}`);
     } catch (e) {
         spinner.fail(`Connection failed: ${e.message}`);
         process.exit(1);

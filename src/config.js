@@ -5,13 +5,14 @@ const yaml = require('yaml');
 const dotenv = require('dotenv');
 const chalk = require('chalk');
 const micromatch = require('micromatch');
+const { expandHome } = require('./ssh-auth');
 
 /**
  * Parse the config file (YAML or JSON) and load .env variables.
  * Returns the raw parsed config without branch resolution or validation.
  */
 function parseConfigFile(configPath) {
-    dotenv.config();
+    dotenv.config({ quiet: true });
 
     const resolvedPath = path.resolve(process.cwd(), configPath);
 
@@ -62,88 +63,73 @@ function resolveBranchConfig(rawConfig, branch, force) {
 }
 
 /**
- * For SFTP connections without explicit credentials, attempt to resolve
- * auth from the system's native SSH setup.
- *
- * Priority: ~/.ssh/config → SSH Agent → default key files
+ * Look up the settings that ~/.ssh/config holds for a host.
+ * Keys are lowercased because OpenSSH keywords are case-insensitive.
+ */
+function readSSHConfig(sshDir, host) {
+    const sshConfigPath = path.join(sshDir, 'config');
+    if (!fs.existsSync(sshConfigPath)) return {};
+
+    try {
+        const SSHConfig = require('ssh-config');
+        return SSHConfig
+            .parse(fs.readFileSync(sshConfigPath, 'utf8'))
+            .compute(host, { ignoreCase: true });
+    } catch (err) {
+        console.warn(chalk.yellow(`  ⚠ Could not parse ~/.ssh/config: ${err.message}`));
+        return {};
+    }
+}
+
+/**
+ * Pick the SSH agent socket: IdentityAgent from ~/.ssh/config, or else the
+ * system default. The agent may still turn out to be empty or unreachable.
+ */
+function resolveAgentSocket(identityAgent) {
+    if (identityAgent && identityAgent.toLowerCase() === 'none') return null;
+    if (identityAgent && identityAgent !== 'SSH_AUTH_SOCK') {
+        return identityAgent.startsWith('$')
+            ? process.env[identityAgent.replace(/^\$\{?|\}$/g, '')]
+            : expandHome(identityAgent.replace(/%d/g, () => os.homedir()));
+    }
+    return process.env.SSH_AUTH_SOCK
+        || (process.platform === 'win32' ? '\\\\.\\pipe\\openssh-ssh-agent' : null);
+}
+
+/**
+ * For SFTP connections, fill in missing settings from the system's native SSH
+ * setup and collect every key source that could authenticate the connection.
+ * The sources are tried in turn on connect (see ssh-auth.js).
  */
 function resolveSSHDefaults(config) {
     if (config.protocol !== 'sftp') return;
 
     const sshDir = path.join(os.homedir(), '.ssh');
+    const host = String(config.server);
+    const hostEntry = readSSHConfig(sshDir, host);
 
-    const sshConfigPath = path.join(sshDir, 'config');
-    if (fs.existsSync(sshConfigPath)) {
-        try {
-            const SSHConfig = require('ssh-config');
-            const parsed = SSHConfig.parse(fs.readFileSync(sshConfigPath, 'utf8'));
-            const hostEntry = parsed.compute(config.server);
-
-            if (hostEntry) {
-                if (hostEntry.HostName) {
-                    config._originalHost = config.server;
-                    config.server = hostEntry.HostName;
-                }
-
-                if (hostEntry.User && !config.user) {
-                    config.user = hostEntry.User;
-                }
-                if (hostEntry.Port && !config.port) {
-                    config.port = parseInt(hostEntry.Port, 10);
-                }
-
-                // IdentityFile — compute() returns string[] when multiple match
-                if (hostEntry.IdentityFile && !config.privateKeyPath) {
-                    const identityFiles = Array.isArray(hostEntry.IdentityFile)
-                        ? hostEntry.IdentityFile
-                        : [hostEntry.IdentityFile];
-
-                    for (let keyPath of identityFiles) {
-                        keyPath = keyPath.replace(/\.pub$/, '');
-                        keyPath = keyPath.replace(/^~|%d/g, os.homedir());
-                        keyPath = keyPath.replace(/%h/g, config.server);
-
-                        if (fs.existsSync(keyPath)) {
-                            config.privateKeyPath = keyPath;
-                            console.log(chalk.dim(
-                                `  Using SSH key from ~/.ssh/config: ${identityFiles[0]}`
-                            ));
-                            break;
-                        }
-                    }
-                }
-            }
-        } catch (err) {
-            console.warn(chalk.yellow(
-                `  ⚠ Could not parse ~/.ssh/config: ${err.message}`
-            ));
-        }
+    if (hostEntry.hostname) {
+        config.server = hostEntry.hostname.replace(/%h/g, () => host);
+    }
+    if (hostEntry.user && !config.user) {
+        config.user = hostEntry.user;
+    }
+    if (hostEntry.port && !config.port) {
+        config.port = parseInt(hostEntry.port, 10);
     }
 
-    if (!config.privateKeyPath && !config.password) {
-        const agentSocket = process.env.SSH_AUTH_SOCK
-            || (process.platform === 'win32'
-                ? '\\\\.\\pipe\\openssh-ssh-agent'
-                : null);
+    // A .pub IdentityFile stands for its private key, which may live only in the agent
+    config._identityFiles = [].concat(hostEntry.identityfile || [])
+        .map(keyPath => expandHome(keyPath.replace(/\.pub$/, ''))
+            .replace(/%d/g, () => os.homedir())
+            .replace(/%h/g, () => config.server))
+        .filter(keyPath => fs.existsSync(keyPath));
 
-        if (agentSocket) {
-            config._agent = agentSocket;
-            console.log(chalk.dim('  Using SSH agent for authentication.'));
-            return; // agent handles auth — no key file needed
-        }
-    }
+    config._agent = resolveAgentSocket(hostEntry.identityagent);
 
-    if (!config.privateKeyPath && !config.password && !config._agent) {
-        const defaultKeys = ['id_ed25519', 'id_rsa', 'id_ecdsa'];
-        for (const keyName of defaultKeys) {
-            const keyPath = path.join(sshDir, keyName);
-            if (fs.existsSync(keyPath)) {
-                config.privateKeyPath = keyPath;
-                console.log(chalk.dim(`  Using default SSH key: ~/.ssh/${keyName}`));
-                break;
-            }
-        }
-    }
+    config._defaultKeys = ['id_ed25519', 'id_rsa', 'id_ecdsa']
+        .map(keyName => path.join(sshDir, keyName))
+        .filter(keyPath => fs.existsSync(keyPath) && !config._identityFiles.includes(keyPath));
 }
 
 /**
@@ -194,8 +180,15 @@ function validateAndNormalize(config) {
         throw new Error("Missing required configuration field: 'user'");
     }
 
-    if (!config.password && !config.privateKeyPath && !config._agent) {
+    const hasNativeSSHAuth = config.protocol === 'sftp'
+        && (config._agent || config._identityFiles.length > 0 || config._defaultKeys.length > 0);
+    if (!config.password && !config.privateKeyPath && !hasNativeSSHAuth) {
         throw new Error('No credentials provided. Set DEPLOY_PASSWORD or DEPLOY_PRIVATE_KEY_PATH in a .env file.');
+    }
+
+    // SFTP has no notion of `~`; relative paths already start at the login directory
+    if (config.protocol === 'sftp') {
+        config.remote_dir = config.remote_dir.replace(/^~(?=$|\/)/, '.');
     }
 
     config.port = config.port || (config.protocol === 'sftp' ? 22 : 21);

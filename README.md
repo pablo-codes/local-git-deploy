@@ -66,11 +66,13 @@ _Tip: If your SFTP server requires both a private key and a passphrase, provide 
 
 ## Zero-Config SFTP
 
-If you already have SSH key auth set up with your server, you may not need any credentials in your config at all. The tool automatically checks:
+If `ssh user@your-server` already works without a password, no credentials are needed in your config at all, whether `server` is a hostname, an IP address, or an alias. Like `ssh`, the tool tries each available source in turn until the server accepts one:
 
-1. **`~/.ssh/config`** — resolves host aliases, user, port, and identity files
-2. **SSH Agent** — uses keys loaded via `ssh-add` (works on Linux, macOS, and Windows OpenSSH)
-3. **Default key paths** — probes `~/.ssh/id_ed25519`, `~/.ssh/id_rsa`, `~/.ssh/id_ecdsa`
+1. **`~/.ssh/config`** — resolves host aliases, user, port, and identity files (this file is optional)
+2. **SSH Agent** — uses keys loaded via `ssh-add` (works on Linux, macOS, and Windows OpenSSH), or the agent set by `IdentityAgent`
+3. **Default key paths** — `~/.ssh/id_ed25519`, `~/.ssh/id_rsa`, `~/.ssh/id_ecdsa`
+
+A source that is missing, empty, or rejected is skipped, and the next one is tried.
 
 **Minimal config — no `.env` needed:**
 
@@ -91,7 +93,7 @@ Host myserver
 
 Then `local-git-deploy` will automatically resolve the hostname, user, and key — just like `ssh myserver` or VS Code Remote SSH.
 
-> **Priority:** Explicit credentials (`.env` or YAML) always override auto-detected ones. Zero-config only activates as a fallback.
+> **Priority:** If you set `DEPLOY_PRIVATE_KEY_PATH`, it is tried first and default key paths are not used. `DEPLOY_PASSWORD` is tried before the agent and default keys, but only if the server accepts passwords.
 
 > **Encrypted keys:** If your auto-detected key is passphrase-protected, set `DEPLOY_PASSWORD` in your `.env` as the passphrase, or load the key into your SSH agent with `ssh-add`.
 
@@ -290,6 +292,12 @@ Each branch gets its own state file on the remote server (e.g., `.deploy-sync-st
 ---
 
 ## Troubleshooting
+
+**"Could not authenticate as user@server"?**
+The message lists which keys the server rejected and which could not be used (for example, an encrypted key with no passphrase). First check that `ssh user@server` works.
+
+**"Permission denied" creating `remote_dir` over SFTP?**
+An absolute `remote_dir` starts at the server's root, not at your login directory as on many FTP hosts. Use the full path (`/sites/example.com/files`), or a path relative to your login directory (`files` or `~/files`).
 
 **Deployment failed midway?**
 No problem. The `.deploy-sync-state` only updates on a successful deploy. Just fix the issue and re-run `local-git-deploy` — it will re-attempt only the affected files.

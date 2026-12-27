@@ -3,6 +3,7 @@ const path = require('path');
 const fs = require('fs');
 const os = require('os');
 const chalk = require('chalk');
+const { buildAuthMethods, createAuthHandler } = require('../ssh-auth');
 
 class SFTPClient {
     constructor(config) {
@@ -15,48 +16,31 @@ class SFTPClient {
     }
 
     async connect() {
-        const connectOptions = {
-            host: this.config.server,
-            port: this.config.port,
-            username: this.config.user,
-            readyTimeout: 20000,
-            retries: 1,
-        };
-
-        if (this.config.privateKeyPath) {
-            // Expand `~` since Node's path.resolve does not handle it
-            const expandedPath = this.config.privateKeyPath.startsWith('~')
-                ? path.join(os.homedir(), this.config.privateKeyPath.slice(1))
-                : this.config.privateKeyPath;
-
-            connectOptions.privateKey = fs.readFileSync(path.resolve(process.cwd(), expandedPath));
-
-            // If a password is also provided, use it as key passphrase (and optionally password for 2FA)
-            if (this.config.password) {
-                connectOptions.passphrase = this.config.password;
-                connectOptions.password = this.config.password;
-            }
-        } else if (this.config.password) {
-            connectOptions.password = this.config.password;
-        }
-
-        // SSH Agent auth — keys managed by ssh-agent / OpenSSH agent
-        if (this.config._agent) {
-            connectOptions.agent = this.config._agent;
-        }
+        const { server, port, user } = this.config;
+        const { methods, skipped } = await buildAuthMethods(this.config);
+        const tried = [];
 
         try {
-            await this.client.connect(connectOptions);
+            await this.client.connect({
+                host: server,
+                port,
+                username: user,
+                readyTimeout: 20000,
+                authHandler: createAuthHandler(user, methods, tried),
+            });
         } catch (err) {
-            if (err.message && err.message.toLowerCase().includes('passphrase')) {
-                throw new Error(
-                    `SSH key is encrypted but no passphrase was provided. ` +
-                    `Either set DEPLOY_PASSWORD as the passphrase in your .env, ` +
-                    `or load the key into ssh-agent (ssh-add).`
-                );
-            }
-            throw err;
+            if (!/authentication (methods failed|failures)/i.test(err.message)) throw err;
+            throw new Error(
+                `Could not authenticate as ${user}@${server}.\n` +
+                `  Rejected by the server: ${tried.join(', ') || 'nothing to offer that it accepts'}\n` +
+                (skipped.length ? `  Not usable: ${skipped.join(', ')}\n` : '') +
+                `  Check that "ssh -p ${port} ${user}@${server}" works. For an encrypted key, load it with ` +
+                `ssh-add or set DEPLOY_PASSWORD to its passphrase.`
+            );
         }
+
+        // The last method attempted is the one that completed the login
+        this.authenticatedWith = tried[tried.length - 1];
     }
 
     async disconnect() {
@@ -67,7 +51,30 @@ class SFTPClient {
         const dir = path.dirname(remotePath).replace(/\\/g, '/');
         const exists = await this.client.exists(dir);
         if (!exists) {
-            await this.client.mkdir(dir, true);
+            try {
+                await this.client.mkdir(dir, true);
+            } catch (err) {
+                throw new Error(err.message + await this.remoteDirHint());
+            }
+        }
+    }
+
+    /**
+     * An absolute remote_dir starts at the server's root, not at the login
+     * directory as it does with many FTP hosts. Point out that mix-up when the
+     * same path does exist inside the login directory.
+     */
+    async remoteDirHint() {
+        const remoteDir = this.config.remote_dir;
+        if (!remoteDir.startsWith('/')) return '';
+        try {
+            if (await this.client.exists(remoteDir)) return '';
+            const suggestion = path.posix.join(await this.client.cwd(), remoteDir);
+            if (!await this.client.exists(suggestion)) return '';
+            return `\n  remote_dir "${remoteDir}" does not exist on the server, but "${suggestion}" does. ` +
+                `Did you mean "remote_dir: ${suggestion}"?`;
+        } catch {
+            return '';
         }
     }
 
